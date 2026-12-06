@@ -15,7 +15,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,10 +27,11 @@ import (
 )
 
 const (
-	libName         = "laravel-go-posthog"
-	libVersion      = "0.1.0"
-	maxDeviceIDLen  = 128
-	maxResponseBody = 2 << 20 // 2 MiB
+	libName             = "laravel-go-posthog"
+	libVersion          = "0.1.0"
+	maxDeviceIDLen      = 128
+	maxResponseBody     = 2 << 20 // 2 MiB
+	maxFlagCacheEntries = 10_000
 )
 
 type flagCacheItem struct {
@@ -94,13 +94,17 @@ func (c *Client) Register(app *laravel.Registrar) error {
 		}
 	}
 
+	prefix, err := cfg.NormalizedProxyPath()
+	if err != nil {
+		if cfg.ProxyEnabled {
+			return err
+		}
+		prefix = DefaultProxyPath
+	}
+
 	c.init(cfg)
 	app.Services(c)
 
-	prefix, err := cfg.NormalizedProxyPath()
-	if err != nil {
-		prefix = DefaultProxyPath
-	}
 	wildcard := prefix + "/{rest...}"
 	app.Bare(func(route *routing.Router, _ *config.Config) {
 		route.Post(wildcard, c.ProxyHandler).Name("posthog.proxy.post")
@@ -181,9 +185,12 @@ func (c *Client) ClientConfig(analyticsConsented *bool) ClientConfig {
 
 	var apiHost string
 	if cfg.ProxyEnabled {
-		if p, err := cfg.NormalizedProxyPath(); err == nil {
-			apiHost = p
+		p, err := cfg.NormalizedProxyPath()
+		if err != nil {
+			// Fail closed rather than silently bypassing the configured first-party proxy.
+			return DisabledClientConfig(cfg.RespectConsent)
 		}
+		apiHost = p
 	}
 	if apiHost == "" {
 		h, err := cfg.ValidatedHost()
@@ -402,7 +409,10 @@ func (c *Client) EvaluateFlags(ctx context.Context, distinctID string, groups ma
 	}
 
 	ttl := cfg.EffectiveFlagCacheTTL()
-	cacheKey := flagsCacheKey(host, trimmedID, groups, personProps)
+	cacheKey, err := flagsCacheKey(host, apiKey, trimmedID, groups, personProps)
+	if err != nil {
+		return nil, wrapError(ErrInvalidRequest, "failed to encode feature flag inputs", err)
+	}
 
 	if ttl > 0 {
 		if cached, ok := c.getCachedFlags(ctx, cacheKey); ok {
@@ -452,7 +462,7 @@ func (c *Client) IsFeatureEnabled(ctx context.Context, flagKey, distinctID strin
 func (c *Client) getCachedFlags(ctx context.Context, key string) (FeatureFlagsResponse, bool) {
 	if hasLaravelCache(ctx) {
 		if v, ok, err := cache.Get[FeatureFlagsResponse](ctx, key); err == nil && ok {
-			return v, true
+			return cloneFlagsResp(v), true
 		}
 	}
 	c.mu.RLock()
@@ -462,15 +472,24 @@ func (c *Client) getCachedFlags(ctx context.Context, key string) (FeatureFlagsRe
 	c.flagMu.RLock()
 	item, ok := c.flagCache[key]
 	c.flagMu.RUnlock()
-	if ok && now.Before(item.expiresAt) {
+	if !ok {
+		return FeatureFlagsResponse{}, false
+	}
+	if now.Before(item.expiresAt) {
 		return cloneFlagsResp(item.resp), true
 	}
+	c.flagMu.Lock()
+	if cur, exists := c.flagCache[key]; exists && !now.Before(cur.expiresAt) {
+		delete(c.flagCache, key)
+	}
+	c.flagMu.Unlock()
 	return FeatureFlagsResponse{}, false
 }
 
 func (c *Client) putCachedFlags(ctx context.Context, key string, resp FeatureFlagsResponse, ttl time.Duration) {
+	cloned := cloneFlagsResp(resp)
 	if hasLaravelCache(ctx) {
-		_ = cache.Put(ctx, key, resp, ttl)
+		_ = cache.Put(ctx, key, cloned, ttl)
 	}
 	c.mu.RLock()
 	now := c.nowFn()
@@ -480,21 +499,60 @@ func (c *Client) putCachedFlags(ctx context.Context, key string, resp FeatureFla
 	if c.flagCache == nil {
 		c.flagCache = make(map[string]flagCacheItem)
 	}
-	c.flagCache[key] = flagCacheItem{resp: cloneFlagsResp(resp), expiresAt: now.Add(ttl)}
+	if _, exists := c.flagCache[key]; !exists && len(c.flagCache) >= maxFlagCacheEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, it := range c.flagCache {
+			if !now.Before(it.expiresAt) {
+				delete(c.flagCache, k)
+			} else if oldestKey == "" || it.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = it.expiresAt
+			}
+		}
+		if len(c.flagCache) >= maxFlagCacheEntries && oldestKey != "" {
+			delete(c.flagCache, oldestKey)
+		}
+	}
+	c.flagCache[key] = flagCacheItem{resp: cloned, expiresAt: now.Add(ttl)}
 	c.flagMu.Unlock()
 }
 
 func cloneFlagsResp(in FeatureFlagsResponse) FeatureFlagsResponse {
 	out := FeatureFlagsResponse{ErrorsWhileComputingFlags: in.ErrorsWhileComputingFlags}
 	if in.FeatureFlags != nil {
-		out.FeatureFlags = make(map[string]any, len(in.FeatureFlags))
-		maps.Copy(out.FeatureFlags, in.FeatureFlags)
+		out.FeatureFlags = cloneAnyMap(in.FeatureFlags)
 	}
 	if in.FeatureFlagPayloads != nil {
-		out.FeatureFlagPayloads = make(map[string]any, len(in.FeatureFlagPayloads))
-		maps.Copy(out.FeatureFlagPayloads, in.FeatureFlagPayloads)
+		out.FeatureFlagPayloads = cloneAnyMap(in.FeatureFlagPayloads)
 	}
 	return out
+}
+
+func cloneAnyMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneJSONValue(v)
+	}
+	return out
+}
+
+func cloneJSONValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(tv)
+	case []any:
+		cp := make([]any, len(tv))
+		for i, elem := range tv {
+			cp[i] = cloneJSONValue(elem)
+		}
+		return cp
+	default:
+		return v
+	}
 }
 
 func (c *Client) enrichProperties(cfg *Config, input map[string]any) map[string]any {
@@ -552,6 +610,9 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, payload any) ([]
 	if err != nil {
 		return nil, wrapError(ErrHTTP, err.Error(), err)
 	}
+	if len(body) > maxResponseBody {
+		return nil, wrapError(ErrAPI, "PostHog API response exceeds maximum allowed size", nil)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &Error{
 			Status:         http.StatusBadGateway,
@@ -573,31 +634,26 @@ func validateEvent(event CaptureEvent) error {
 	return nil
 }
 
-func flagsCacheKey(host, distinctID string, groups map[string]string, personProps map[string]any) string {
-	h := sha256.New()
-	_, _ = h.Write([]byte(host))
-	_, _ = h.Write([]byte("|"))
-	_, _ = h.Write([]byte(distinctID))
-	_, _ = h.Write([]byte("|"))
-
-	// Deterministic sorted encoding for groups & personProps.
-	if len(groups) > 0 {
-		keys := make([]string, 0, len(groups))
-		for k := range groups {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			_, _ = h.Write([]byte(k + "=" + groups[k] + ";"))
-		}
+func flagsCacheKey(host, apiKey, distinctID string, groups map[string]string, personProps map[string]any) (string, error) {
+	keyInput := struct {
+		Host        string            `json:"host"`
+		APIKey      string            `json:"apiKey"`
+		DistinctID  string            `json:"distinctId"`
+		Groups      map[string]string `json:"groups,omitempty"`
+		PersonProps map[string]any    `json:"personProps,omitempty"`
+	}{
+		Host:        host,
+		APIKey:      apiKey,
+		DistinctID:  distinctID,
+		Groups:      groups,
+		PersonProps: personProps,
 	}
-	_, _ = h.Write([]byte("|"))
-	if len(personProps) > 0 {
-		b, _ := json.Marshal(personProps)
-		_, _ = h.Write(b)
+	encoded, err := json.Marshal(keyInput)
+	if err != nil {
+		return "", err
 	}
-	sum := h.Sum(nil)
-	return "posthog:flags:" + hex.EncodeToString(sum[:16])
+	sum := sha256.Sum256(encoded)
+	return "posthog:flags:v2:" + hex.EncodeToString(sum[:16]), nil
 }
 
 func sanitizeDeviceID(raw string) (string, bool) {

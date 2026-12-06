@@ -79,12 +79,12 @@ func NewEvent(event, distinctID string) CaptureEvent {
 	}
 }
 
-// Prop sets a single property on the event and returns the updated CaptureEvent.
+// Prop sets a single property on the event and returns a new CaptureEvent without mutating the receiver's map.
 func (e CaptureEvent) Prop(key string, value any) CaptureEvent {
-	if e.Properties == nil {
-		e.Properties = make(map[string]any)
-	}
-	e.Properties[key] = value
+	props := make(map[string]any, len(e.Properties)+1)
+	maps.Copy(props, e.Properties)
+	props[key] = value
+	e.Properties = props
 	return e
 }
 
@@ -116,17 +116,20 @@ func (e CaptureEvent) SetOncePersonProps(props map[string]any) CaptureEvent {
 	return e
 }
 
-// Group attaches a $groups entry associating this event with a PostHog group.
+// Group attaches a $groups entry associating this event with a PostHog group without mutating the receiver's maps.
 func (e CaptureEvent) Group(groupType, groupKey string) CaptureEvent {
-	if e.Properties == nil {
-		e.Properties = make(map[string]any)
-	}
-	groups, ok := e.Properties["$groups"].(map[string]any)
-	if !ok {
-		groups = make(map[string]any)
-		e.Properties["$groups"] = groups
+	props := make(map[string]any, len(e.Properties)+1)
+	maps.Copy(props, e.Properties)
+	var groups map[string]any
+	if existing, ok := props["$groups"].(map[string]any); ok {
+		groups = make(map[string]any, len(existing)+1)
+		maps.Copy(groups, existing)
+	} else {
+		groups = make(map[string]any, 1)
 	}
 	groups[groupType] = groupKey
+	props["$groups"] = groups
+	e.Properties = props
 	return e
 }
 

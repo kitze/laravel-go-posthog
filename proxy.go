@@ -116,9 +116,12 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 	}
 	defer upstreamResp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(upstreamResp.Body, MaxProxyBodyBytes))
+	respBytes, err := io.ReadAll(io.LimitReader(upstreamResp.Body, MaxProxyBodyBytes+1))
 	if err != nil {
 		return web.Abortf(http.StatusBadGateway, "PostHog upstream response failed.")
+	}
+	if len(respBytes) > MaxProxyBodyBytes {
+		return web.Abortf(http.StatusBadGateway, "PostHog upstream response too large.")
 	}
 
 	ct := strings.TrimSpace(upstreamResp.Header.Get("Content-Type"))

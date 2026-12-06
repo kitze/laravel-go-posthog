@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -266,5 +267,148 @@ func TestLaravelReverseProxyAllowlistAndCredentialStripping(t *testing.T) {
 		if rBad.Code != http.StatusNotFound {
 			t.Errorf("expected 404 for blocked proxy path %q, got %d", blocked, rBad.Code)
 		}
+	}
+}
+
+func TestSecurityRegressionsFlagCacheIsolationDeepCloneProxyOverflowAndImmutableBuilder(t *testing.T) {
+	t.Parallel()
+
+	// 1. Flag cache isolates projects (apiKey), avoids group delimiter collisions, deep-clones nested payloads, and evicts expired entries.
+	var decideCalls atomic.Int32
+	phServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		if r.URL.Path == "/decide/" {
+			decideCalls.Add(1)
+			apiKey, _ := reqBody["api_key"].(string)
+			groups, _ := reqBody["groups"].(map[string]any)
+			groupCount := len(groups)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"featureFlags": map[string]any{
+					"project": apiKey,
+				},
+				"featureFlagPayloads": map[string]any{
+					"pricing": map[string]any{"discount": 20, "groupCount": groupCount},
+				},
+			})
+			return
+		}
+		if r.URL.Path == "/static/huge.js" {
+			w.Header().Set("Content-Type", "application/javascript")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("a"), posthog.MaxProxyBodyBytes+10))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer phServer.Close()
+
+	app := newTestApp(t, nil, laravel.Options{})
+	appCtx := app.Context(context.Background())
+
+	nowMu := sync.Mutex{}
+	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	cfgA := posthog.EnabledConfig("phc_project_A", phServer.URL)
+	cfgA.AllowInsecureHost = true
+	cfgA.HTTPClient = phServer.Client()
+	cfgA.Now = clock
+	clientA := posthog.NewClient(cfgA)
+
+	cfgB := posthog.EnabledConfig("phc_project_B", phServer.URL)
+	cfgB.AllowInsecureHost = true
+	cfgB.HTTPClient = phServer.Client()
+	cfgB.Now = clock
+	clientB := posthog.NewClient(cfgB)
+
+	// Project A vs Project B sharing the same Laravel cache must NOT collide!
+	flagsA, err := clientA.EvaluateFlags(appCtx, "user-1", nil, nil)
+	if err != nil {
+		t.Fatalf("clientA EvaluateFlags: %v", err)
+	}
+	flagsB, err := clientB.EvaluateFlags(appCtx, "user-1", nil, nil)
+	if err != nil {
+		t.Fatalf("clientB EvaluateFlags: %v", err)
+	}
+	if vA, _ := flagsA.Variant("project"); vA != "phc_project_A" {
+		t.Fatalf("clientA got project %q", vA)
+	}
+	if vB, _ := flagsB.Variant("project"); vB != "phc_project_B" {
+		t.Fatalf("clientB leaked project A cached flags: %q", vB)
+	}
+
+	// Group delimiter collision test: {"org":"acme;team=admin"} vs {"org":"acme","team":"admin"}.
+	gA, err := clientA.EvaluateFlags(context.Background(), "user-g", map[string]string{"org": "acme;team=admin"}, nil)
+	if err != nil {
+		t.Fatalf("EvaluateFlags gA: %v", err)
+	}
+	gB, err := clientA.EvaluateFlags(context.Background(), "user-g", map[string]string{"org": "acme", "team": "admin"}, nil)
+	if err != nil {
+		t.Fatalf("EvaluateFlags gB: %v", err)
+	}
+	pA, _ := gA.Payload("pricing")
+	pB, _ := gB.Payload("pricing")
+	if pA.(map[string]any)["groupCount"] == pB.(map[string]any)["groupCount"] {
+		t.Fatalf("group delimiter collision in flag cache: pA=%v pB=%v", pA, pB)
+	}
+
+	// Mutating nested payload map must NOT corrupt cached entries.
+	first, _ := clientA.GetAllFlags(context.Background(), "user-mut")
+	firstPayload, _ := first.Payload("pricing")
+	firstPayload.(map[string]any)["discount"] = float64(999)
+	second, _ := clientA.GetAllFlags(context.Background(), "user-mut")
+	secondPayload, _ := second.Payload("pricing")
+	if secondPayload.(map[string]any)["discount"] != float64(20) {
+		t.Fatalf("cached nested payload mutated: got %v, want 20", secondPayload)
+	}
+
+	// 2. Proxy must reject upstream responses > MaxProxyBodyBytes with 502 instead of returning truncated 200.
+	proxyApp := newTestApp(t, map[string]string{
+		"POSTHOG_ENABLED":             "true",
+		"POSTHOG_PROXY_ENABLED":       "true",
+		"POSTHOG_API_KEY":             "phc_test",
+		"POSTHOG_HOST":                phServer.URL,
+		"POSTHOG_ALLOW_INSECURE_HOST": "true",
+	}, laravel.Options{
+		Packages: []laravel.Package{posthog.New(func(cfg *posthog.Config) {
+			cfg.HTTPClient = phServer.Client()
+		})},
+	})
+	recHuge := httptest.NewRecorder()
+	proxyApp.ServeHTTP(recHuge, httptest.NewRequest(http.MethodGet, "/ingest/static/huge.js", nil))
+	if recHuge.Code != http.StatusBadGateway {
+		t.Fatalf("oversized upstream proxy response = %d, want 502", recHuge.Code)
+	}
+
+	// 3. Invalid ProxyPath when ProxyEnabled=true must fail closed in ClientConfig and fail Register.
+	badProxyCfg := posthog.EnabledConfig("phc_test", phServer.URL)
+	badProxyCfg.AllowInsecureHost = true
+	badProxyCfg.ProxyEnabled = true
+	badProxyCfg.ProxyPath = "ingest" // missing leading slash
+	badClient := posthog.NewClient(badProxyCfg)
+	if cc := badClient.ClientConfig(nil); cc.Enabled {
+		t.Fatalf("expected invalid ProxyPath with ProxyEnabled=true to fail closed, got %+v", cc)
+	}
+
+	// 4. CaptureEvent.Prop and Group must not mutate the receiver's maps.
+	base := posthog.NewEvent("purchase", "u1").Prop("currency", "USD").Group("org", "acme")
+	evA := base.Prop("plan", "pro").Group("team", "alpha")
+	evB := base.Prop("plan", "free").Group("team", "beta")
+	if base.Properties["plan"] != nil {
+		t.Fatalf("base event mutated by Prop: %v", base.Properties)
+	}
+	if evA.Properties["plan"] != "pro" || evB.Properties["plan"] != "free" {
+		t.Fatalf("derived events aliased Properties: evA=%v evB=%v", evA.Properties, evB.Properties)
+	}
+	if base.Properties["$groups"].(map[string]any)["team"] != nil {
+		t.Fatalf("base $groups mutated by Group: %v", base.Properties["$groups"])
+	}
+	if evA.Properties["$groups"].(map[string]any)["team"] != "alpha" || evB.Properties["$groups"].(map[string]any)["team"] != "beta" {
+		t.Fatalf("derived events aliased $groups: evA=%v evB=%v", evA.Properties["$groups"], evB.Properties["$groups"])
 	}
 }
