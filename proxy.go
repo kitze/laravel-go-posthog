@@ -3,11 +3,100 @@ package posthog
 import (
 	"bytes"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 
 	"go.laravel.com/web"
 )
+
+const maxForwardedHeaderBytes = 512
+
+// botUAMarkers matches explicit crawler, scraper, preview-bot, and headless-browser UAs.
+// Empty UAs are intentionally not matched so synthetic test requests continue working.
+var botUAMarkers = []string{
+	"googlebot",
+	"googleother",
+	"adsbot-google",
+	"mediapartners-google",
+	"bingbot",
+	"msnbot",
+	"slurp",
+	"duckduckbot",
+	"baiduspider",
+	"yandexbot",
+	"yandex.com/bots",
+	"applebot",
+	"semrushbot",
+	"ahrefsbot",
+	"mj12bot",
+	"dotbot",
+	"petalbot",
+	"bytespider",
+	"gptbot",
+	"oai-searchbot",
+	"chatgpt-user",
+	"claudebot",
+	"claude-web",
+	"anthropic-ai",
+	"perplexitybot",
+	"ccbot",
+	"meta-externalagent",
+	"facebookexternalhit",
+	"twitterbot",
+	"slackbot",
+	"discordbot",
+	"linkedinbot",
+	"telegrambot",
+	"whatsapp",
+	"headlesschrome",
+	"phantomjs",
+	"puppeteer",
+	"playwright",
+	"selenium",
+	"webdriver",
+	"lighthouse",
+	"pagespeed",
+	"pingdom",
+	"uptimerobot",
+	"statuscake",
+	"datadog",
+	"curl/",
+	"wget/",
+	"python-requests",
+	"python-urllib",
+	"go-http-client",
+	"libwww-perl",
+	"scrapy",
+	"crawler",
+	"spider",
+	"bot/",
+	"bot;",
+}
+
+// IsBotUserAgent reports whether ua contains an explicit crawler/bot/headless marker.
+func IsBotUserAgent(ua string) bool {
+	trimmed := strings.TrimSpace(ua)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, marker := range botUAMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIngestEventPath(subpath string) bool {
+	switch strings.TrimRight(strings.TrimLeft(subpath, "/"), "/") {
+	case "e", "capture", "batch", "s", "i/v0/e", "engage":
+		return true
+	default:
+		return false
+	}
+}
 
 // IsAllowedProxyPath strictly allowlists PostHog ingest & static asset paths to prevent open SSRF.
 func IsAllowedProxyPath(path string) bool {
@@ -32,12 +121,57 @@ func IsAllowedProxyPath(path string) bool {
 	return strings.HasPrefix(clean, "static/") || strings.HasPrefix(clean, "array/")
 }
 
+func sanitizeForwardedHeader(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxForwardedHeaderBytes || hasControlASCII(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+func parseValidIP(raw string) string {
+	candidate := strings.Trim(strings.TrimSpace(raw), `"`)
+	if host, _, err := net.SplitHostPort(candidate); err == nil {
+		candidate = host
+	}
+	ip := net.ParseIP(candidate)
+	if ip == nil || ip.IsUnspecified() {
+		return ""
+	}
+	return ip.String()
+}
+
+// resolveClientIP picks the best client IP for PostHog GeoIP enrichment:
+// CF-Connecting-IP -> True-Client-IP -> first valid X-Forwarded-For -> X-Real-IP -> RemoteAddr.
+func resolveClientIP(r *web.Request) string {
+	for _, hdr := range []string{"CF-Connecting-IP", "True-Client-IP"} {
+		if ip := parseValidIP(r.Header.Get(hdr)); ip != "" {
+			return ip
+		}
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		for _, part := range strings.Split(xff, ",") {
+			if ip := parseValidIP(part); ip != "" {
+				return ip
+			}
+		}
+	}
+	if ip := parseValidIP(r.Header.Get("X-Real-IP")); ip != "" {
+		return ip
+	}
+	return parseValidIP(r.RemoteAddr)
+}
+
 // ProxyHandler is the opt-in first-party reverse proxy for PostHog browser traffic.
 //
-// Security hardening:
+// Security & fidelity hardening:
 //   - Fails closed with 404 unless BOTH Enabled and ProxyEnabled are true.
 //   - Strictly allowlists PostHog ingest paths via IsAllowedProxyPath (never an open SSRF proxy).
 //   - Strips ALL application Cookie and Authorization headers before forwarding upstream.
+//   - Drops explicit bot/crawler User-Agents on ingest endpoints so crawlers never pollute analytics.
+//   - Forwards sanitized User-Agent, Accept-Language, Content-Encoding, and client IP
+//     (CF-Connecting-IP / X-Forwarded-For / X-Real-IP) so PostHog resolves $browser, $os,
+//     $device_type, and GeoIP country/timezone.
 //   - Caps POST bodies at 2 MiB (413 Content Too Large).
 //   - Emits Cache-Control: private, no-store and X-Content-Type-Options: nosniff.
 func (c *Client) ProxyHandler(r *web.Request) *web.Response {
@@ -61,6 +195,20 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 	if !IsAllowedProxyPath(subpath) {
 		return web.Abort(http.StatusNotFound)
 	}
+
+	ua := sanitizeForwardedHeader(r.Header.Get("User-Agent"))
+	if isIngestEventPath(subpath) && IsBotUserAgent(ua) {
+		return (&web.Response{
+			Status: http.StatusOK,
+			Header: make(http.Header),
+			Body:   []byte(`{"status":1}`),
+		}).
+			WithHeader("Content-Type", "application/json").
+			WithHeader("Cache-Control", "private, no-store").
+			WithHeader("X-Content-Type-Options", "nosniff").
+			WithHeader("X-PostHog-Proxy", "bot-filtered")
+	}
+
 	rawPath := r.URL.Path
 	if r.RequestURI != "" {
 		rawPath, _, _ = strings.Cut(r.RequestURI, "?")
@@ -91,12 +239,12 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 		if err != nil {
 			return web.Abortf(http.StatusBadGateway, "PostHog upstream request failed.")
 		}
-		ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+		ct := sanitizeForwardedHeader(r.Header.Get("Content-Type"))
 		if ct == "" {
 			ct = "application/json"
 		}
 		upstreamReq.Header.Set("Content-Type", ct)
-		if ce := strings.TrimSpace(r.Header.Get("Content-Encoding")); ce != "" && !hasControlASCII(ce) {
+		if ce := sanitizeForwardedHeader(r.Header.Get("Content-Encoding")); ce != "" {
 			upstreamReq.Header.Set("Content-Encoding", ce)
 		}
 	} else {
@@ -109,6 +257,16 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 
 	// Explicitly never copy Cookie or Authorization headers onto upstreamReq!
 	upstreamReq.Header.Set("Accept", "*/*")
+	if ua != "" {
+		upstreamReq.Header.Set("User-Agent", ua)
+	}
+	if lang := sanitizeForwardedHeader(r.Header.Get("Accept-Language")); lang != "" {
+		upstreamReq.Header.Set("Accept-Language", lang)
+	}
+	if ip := resolveClientIP(r); ip != "" {
+		upstreamReq.Header.Set("X-Forwarded-For", ip)
+		upstreamReq.Header.Set("X-Real-IP", ip)
+	}
 
 	upstreamResp, err := httpClient.Do(upstreamReq)
 	if err != nil {

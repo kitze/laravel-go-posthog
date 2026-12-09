@@ -270,6 +270,80 @@ func TestLaravelReverseProxyAllowlistAndCredentialStripping(t *testing.T) {
 	}
 }
 
+func TestProxyForwardsUserAgentClientIPAndDropsBots(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var upstreamHits int
+	var lastUA, lastLang, lastXFF, lastRealIP string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamHits++
+		lastUA = r.Header.Get("User-Agent")
+		lastLang = r.Header.Get("Accept-Language")
+		lastXFF = r.Header.Get("X-Forwarded-For")
+		lastRealIP = r.Header.Get("X-Real-IP")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":1}`))
+	}))
+	defer upstream.Close()
+
+	app := newTestApp(t, map[string]string{
+		"POSTHOG_ENABLED":             "true",
+		"POSTHOG_PROXY_ENABLED":       "true",
+		"POSTHOG_API_KEY":             "phc_test",
+		"POSTHOG_HOST":                upstream.URL,
+		"POSTHOG_ALLOW_INSECURE_HOST": "true",
+	}, laravel.Options{
+		Packages: []laravel.Package{posthog.New(func(cfg *posthog.Config) {
+			cfg.HTTPClient = upstream.Client()
+		})},
+	})
+
+	// 1. Human request forwards UA, Accept-Language, and prefers CF-Connecting-IP over XFF.
+	humanReq := httptest.NewRequest(http.MethodPost, "/ingest/capture/", strings.NewReader(`{"event":"$pageview"}`))
+	humanReq.Header.Set("Content-Type", "application/json")
+	humanReq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36")
+	humanReq.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	humanReq.Header.Set("CF-Connecting-IP", "198.51.100.77")
+	humanReq.Header.Set("X-Forwarded-For", "10.0.0.5")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, humanReq)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("human capture status=%d, want 200", rec.Code)
+	}
+	mu.Lock()
+	if upstreamHits != 1 || !strings.Contains(lastUA, "Chrome/131") || lastLang != "en-US,en;q=0.9" || lastXFF != "198.51.100.77" || lastRealIP != "198.51.100.77" {
+		t.Fatalf("unexpected forwarded headers: hits=%d ua=%q lang=%q xff=%q realip=%q", upstreamHits, lastUA, lastLang, lastXFF, lastRealIP)
+	}
+	mu.Unlock()
+
+	// 2. Explicit bot/crawler UAs are dropped before reaching PostHog upstream!
+	for _, botUA := range []string{
+		"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+		"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)",
+		"curl/8.7.1",
+	} {
+		botReq := httptest.NewRequest(http.MethodPost, "/ingest/capture/", strings.NewReader(`{"event":"$pageview"}`))
+		botReq.Header.Set("Content-Type", "application/json")
+		botReq.Header.Set("User-Agent", botUA)
+		botRec := httptest.NewRecorder()
+		app.ServeHTTP(botRec, botReq)
+		if botRec.Code != http.StatusOK || botRec.Header().Get("X-PostHog-Proxy") != "bot-filtered" {
+			t.Fatalf("expected bot-filtered 200 for %q, got %d hdr=%q", botUA, botRec.Code, botRec.Header().Get("X-PostHog-Proxy"))
+		}
+	}
+	mu.Lock()
+	if upstreamHits != 1 {
+		t.Fatalf("bot captures leaked upstream: hits=%d, want 1", upstreamHits)
+	}
+	mu.Unlock()
+}
+
 func TestSecurityRegressionsFlagCacheIsolationDeepCloneProxyOverflowAndImmutableBuilder(t *testing.T) {
 	t.Parallel()
 
