@@ -296,14 +296,16 @@ func TestProxyForwardsUserAgentClientIPAndDropsBots(t *testing.T) {
 		"POSTHOG_API_KEY":             "phc_test",
 		"POSTHOG_HOST":                upstream.URL,
 		"POSTHOG_ALLOW_INSECURE_HOST": "true",
+		"POSTHOG_TRUSTED_PROXY_CIDRS": "192.0.2.1/32,10.0.0.0/8",
 	}, laravel.Options{
 		Packages: []laravel.Package{posthog.New(func(cfg *posthog.Config) {
 			cfg.HTTPClient = upstream.Client()
 		})},
 	})
 
-	// 1. Human request forwards UA, Accept-Language, and prefers CF-Connecting-IP over XFF.
+	// 1. Human request from trusted proxy forwards UA, Accept-Language, and prefers CF-Connecting-IP over XFF.
 	humanReq := httptest.NewRequest(http.MethodPost, "/ingest/capture/", strings.NewReader(`{"event":"$pageview"}`))
+	humanReq.RemoteAddr = "192.0.2.1:54321"
 	humanReq.Header.Set("Content-Type", "application/json")
 	humanReq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36")
 	humanReq.Header.Set("Accept-Language", "en-US,en;q=0.9")
@@ -484,5 +486,141 @@ func TestSecurityRegressionsFlagCacheIsolationDeepCloneProxyOverflowAndImmutable
 	}
 	if evA.Properties["$groups"].(map[string]any)["team"] != "alpha" || evB.Properties["$groups"].(map[string]any)["team"] != "beta" {
 		t.Fatalf("derived events aliased $groups: evA=%v evB=%v", evA.Properties["$groups"], evB.Properties["$groups"])
+	}
+}
+
+func TestProxyTrustedCIDRsRightToLeftXFFBogonsWhatsAppAndNoRedirectSSRF(t *testing.T) {
+	t.Parallel()
+
+	var secretHits atomic.Int32
+	secretInternal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		secretHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"secret":"leaked"}`))
+	}))
+	defer secretInternal.Close()
+
+	var mu sync.Mutex
+	var lastXFF, lastRealIP string
+	var upstreamHits atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/static/redirect") {
+			http.Redirect(w, r, secretInternal.URL+"/metadata", http.StatusFound)
+			return
+		}
+		upstreamHits.Add(1)
+		mu.Lock()
+		lastXFF = r.Header.Get("X-Forwarded-For")
+		lastRealIP = r.Header.Get("X-Real-IP")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":1}`))
+	}))
+	defer upstream.Close()
+
+	// 1. Default config (empty TrustedProxyCIDRs) fails closed to r.RemoteAddr!
+	appDefault := newTestApp(t, map[string]string{
+		"POSTHOG_ENABLED":             "true",
+		"POSTHOG_PROXY_ENABLED":       "true",
+		"POSTHOG_API_KEY":             "phc_test",
+		"POSTHOG_HOST":                upstream.URL,
+		"POSTHOG_ALLOW_INSECURE_HOST": "true",
+	}, laravel.Options{
+		Packages: []laravel.Package{posthog.New(func(cfg *posthog.Config) {
+			cfg.HTTPClient = upstream.Client()
+		})},
+	})
+
+	spoofReq := httptest.NewRequest(http.MethodPost, "/ingest/capture/", strings.NewReader(`{"event":"$pageview"}`))
+	spoofReq.RemoteAddr = "198.51.100.10:44444"
+	spoofReq.Header.Set("CF-Connecting-IP", "203.0.113.99")
+	spoofReq.Header.Set("True-Client-IP", "203.0.113.98")
+	spoofReq.Header.Set("X-Forwarded-For", "203.0.113.97")
+	spoofReq.Header.Set("X-Real-IP", "203.0.113.96")
+	rec := httptest.NewRecorder()
+	appDefault.ServeHTTP(rec, spoofReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("default proxy status=%d", rec.Code)
+	}
+	mu.Lock()
+	if lastXFF != "198.51.100.10" || lastRealIP != "198.51.100.10" {
+		t.Fatalf("empty TrustedProxyCIDRs trusted spoofed headers: xff=%q realip=%q", lastXFF, lastRealIP)
+	}
+	mu.Unlock()
+
+	// 2. TrustedProxyCIDRs walks XFF right-to-left past trusted proxies and rejects bogons/private IPs.
+	appTrusted := newTestApp(t, map[string]string{
+		"POSTHOG_ENABLED":             "true",
+		"POSTHOG_PROXY_ENABLED":       "true",
+		"POSTHOG_API_KEY":             "phc_test",
+		"POSTHOG_HOST":                upstream.URL,
+		"POSTHOG_ALLOW_INSECURE_HOST": "true",
+		"POSTHOG_TRUSTED_PROXY_CIDRS": "10.0.0.2/32, 172.16.0.9/32",
+	}, laravel.Options{
+		Middleware: func(m *laravel.Middleware, _ *config.Config) {
+			m.Proxies = []string{"10.0.0.2/32", "172.16.0.9/32"}
+		},
+		Packages: []laravel.Package{posthog.New(func(cfg *posthog.Config) {
+			cfg.HTTPClient = upstream.Client()
+		})},
+	})
+
+	// Left entry is spoofed by attacker; rightmost non-proxy entry (203.0.113.55) must win.
+	xffReq := httptest.NewRequest(http.MethodPost, "/ingest/capture/", strings.NewReader(`{"event":"$pageview"}`))
+	xffReq.RemoteAddr = "10.0.0.2:12345"
+	xffReq.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.55, 172.16.0.9")
+	rec = httptest.NewRecorder()
+	appTrusted.ServeHTTP(rec, xffReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trusted XFF status=%d", rec.Code)
+	}
+	mu.Lock()
+	if lastXFF != "203.0.113.55" || lastRealIP != "203.0.113.55" {
+		t.Fatalf("right-to-left XFF got xff=%q realip=%q, want 203.0.113.55", lastXFF, lastRealIP)
+	}
+	mu.Unlock()
+
+	// Private/loopback/bogon client IP in forwarded headers must be rejected (and must not walk left past bogon).
+	for _, bogon := range []string{"127.0.0.1", "10.1.2.3", "192.168.1.50", "169.254.169.254", "100.64.0.5", "fc00::1", "198.18.0.1"} {
+		bogonReq := httptest.NewRequest(http.MethodPost, "/ingest/capture/", strings.NewReader(`{"event":"$pageview"}`))
+		bogonReq.RemoteAddr = "10.0.0.2:12345"
+		bogonReq.Header.Set("CF-Connecting-IP", bogon)
+		bogonReq.Header.Set("X-Forwarded-For", "203.0.113.77, "+bogon+", 172.16.0.9")
+		bogonReq.Header.Set("X-Real-IP", bogon)
+		rec = httptest.NewRecorder()
+		appTrusted.ServeHTTP(rec, bogonReq)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bogon %q status=%d", bogon, rec.Code)
+		}
+		mu.Lock()
+		if lastXFF != "" || lastRealIP != "" {
+			t.Fatalf("bogon forwarded IP %q leaked upstream: xff=%q realip=%q", bogon, lastXFF, lastRealIP)
+		}
+		mu.Unlock()
+	}
+
+	// 3. Real WhatsApp in-app browser UA is NOT classified as a bot and reaches upstream.
+	whatsappUA := "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 WhatsApp/2.24.12.78"
+	if posthog.IsBotUserAgent(whatsappUA) {
+		t.Fatalf("real WhatsApp in-app browser UA should NOT be treated as bot")
+	}
+	beforeHits := upstreamHits.Load()
+	waReq := httptest.NewRequest(http.MethodPost, "/ingest/capture/", strings.NewReader(`{"event":"$pageview"}`))
+	waReq.Header.Set("User-Agent", whatsappUA)
+	waRec := httptest.NewRecorder()
+	appDefault.ServeHTTP(waRec, waReq)
+	if waRec.Code != http.StatusOK || waRec.Header().Get("X-PostHog-Proxy") == "bot-filtered" || upstreamHits.Load() != beforeHits+1 {
+		t.Fatalf("WhatsApp in-app browser request was wrongly dropped: code=%d hdr=%q hits=%d", waRec.Code, waRec.Header().Get("X-PostHog-Proxy"), upstreamHits.Load())
+	}
+
+	// 4. Upstream 3xx redirect must NEVER be followed (prevents SSRF pivot).
+	redirRec := httptest.NewRecorder()
+	appDefault.ServeHTTP(redirRec, httptest.NewRequest(http.MethodGet, "/ingest/static/redirect", nil))
+	if redirRec.Code != http.StatusFound {
+		t.Fatalf("expected 302 passed through without following redirect, got %d", redirRec.Code)
+	}
+	if secretHits.Load() != 0 {
+		t.Fatalf("proxy followed upstream 3xx redirect to internal server! hits=%d", secretHits.Load())
 	}
 }

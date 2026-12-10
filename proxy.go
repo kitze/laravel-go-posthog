@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"go.laravel.com/web"
@@ -48,7 +49,6 @@ var botUAMarkers = []string{
 	"discordbot",
 	"linkedinbot",
 	"telegrambot",
-	"whatsapp",
 	"headlesschrome",
 	"phantomjs",
 	"puppeteer",
@@ -129,37 +129,150 @@ func sanitizeForwardedHeader(raw string) string {
 	return trimmed
 }
 
-func parseValidIP(raw string) string {
-	candidate := strings.Trim(strings.TrimSpace(raw), `"`)
-	if host, _, err := net.SplitHostPort(candidate); err == nil {
-		candidate = host
-	}
-	ip := net.ParseIP(candidate)
-	if ip == nil || ip.IsUnspecified() {
-		return ""
-	}
-	return ip.String()
+var bogonPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved for future use + broadcast
+	netip.MustParsePrefix("100::/64"),        // Discard-only (RFC 6666)
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation IPv6
 }
 
-// resolveClientIP picks the best client IP for PostHog GeoIP enrichment:
-// CF-Connecting-IP -> True-Client-IP -> first valid X-Forwarded-For -> X-Real-IP -> RemoteAddr.
-func resolveClientIP(r *web.Request) string {
-	for _, hdr := range []string{"CF-Connecting-IP", "True-Client-IP"} {
-		if ip := parseValidIP(r.Header.Get(hdr)); ip != "" {
-			return ip
+func parseAddr(raw string) (netip.Addr, bool) {
+	candidate := strings.Trim(strings.TrimSpace(raw), `"`)
+	if candidate == "" || len(candidate) > 64 {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(candidate); err == nil {
+		return addr.Unmap(), true
+	}
+	if ap, err := netip.ParseAddrPort(candidate); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	if strings.HasPrefix(candidate, "[") && strings.HasSuffix(candidate, "]") {
+		if addr, err := netip.ParseAddr(candidate[1 : len(candidate)-1]); err == nil {
+			return addr.Unmap(), true
 		}
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		for _, part := range strings.Split(xff, ",") {
-			if ip := parseValidIP(part); ip != "" {
-				return ip
+	if host, _, err := net.SplitHostPort(candidate); err == nil {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return addr.Unmap(), true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+func isTrustedProxyAddr(ip netip.Addr, trusted []netip.Prefix) bool {
+	if !ip.IsValid() || len(trusted) == 0 {
+		return false
+	}
+	canonical := ip.Unmap()
+	for _, prefix := range trusted {
+		if prefix.Contains(canonical) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPublicClientIP rejects private, loopback, link-local, multicast, unspecified,
+// and reserved/bogon IP ranges so spoofed internal addresses in forwarded headers
+// are never forwarded upstream.
+func isPublicClientIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	canonical := ip.Unmap()
+	if canonical.IsUnspecified() ||
+		canonical.IsLoopback() ||
+		canonical.IsPrivate() ||
+		canonical.IsLinkLocalUnicast() ||
+		canonical.IsLinkLocalMulticast() ||
+		canonical.IsMulticast() ||
+		canonical.IsInterfaceLocalMulticast() {
+		return false
+	}
+	for _, prefix := range bogonPrefixes {
+		if prefix.Contains(canonical) {
+			return false
+		}
+	}
+	return true
+}
+
+func singleHeaderPublicIP(headers http.Header, canonicalName string) (netip.Addr, bool) {
+	values := headers.Values(canonicalName)
+	if len(values) != 1 {
+		return netip.Addr{}, false
+	}
+	raw := strings.TrimSpace(values[0])
+	if strings.Contains(raw, ",") {
+		return netip.Addr{}, false
+	}
+	ip, ok := parseAddr(raw)
+	if !ok || !isPublicClientIP(ip) {
+		return netip.Addr{}, false
+	}
+	return ip, true
+}
+
+// resolveClientIP resolves the client IP for PostHog GeoIP enrichment.
+// Forwarding headers (CF-Connecting-IP, True-Client-IP, X-Forwarded-For, X-Real-IP)
+// are ignored unless the immediate peer (r.RemoteAddr) matches trusted.
+// X-Forwarded-For is walked right-to-left past trusted proxies, and private,
+// loopback, or bogon client IPs from forwarded headers are rejected.
+func resolveClientIP(r *web.Request, trusted []netip.Prefix) string {
+	peer, hasPeer := parseAddr(r.RemoteAddr)
+	if !hasPeer || !isTrustedProxyAddr(peer, trusted) {
+		if hasPeer && !peer.IsUnspecified() {
+			return peer.String()
+		}
+		return ""
+	}
+
+	for _, hdr := range []string{"Cf-Connecting-Ip", "True-Client-Ip"} {
+		if ip, ok := singleHeaderPublicIP(r.Header, hdr); ok {
+			return ip.String()
+		}
+	}
+
+	if xffValues := r.Header.Values("X-Forwarded-For"); len(xffValues) > 0 {
+		var rawParts []string
+		for _, hv := range xffValues {
+			for part := range strings.SplitSeq(hv, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					rawParts = append(rawParts, trimmed)
+				}
 			}
 		}
+		for i := len(rawParts) - 1; i >= 0; i-- {
+			ip, ok := parseAddr(rawParts[i])
+			if !ok {
+				// Stop at malformed hop instead of trusting client-controlled left entries.
+				break
+			}
+			if isTrustedProxyAddr(ip, trusted) {
+				continue
+			}
+			if isPublicClientIP(ip) {
+				return ip.String()
+			}
+			// First untrusted hop is private/loopback/bogon; do not walk further left.
+			break
+		}
 	}
-	if ip := parseValidIP(r.Header.Get("X-Real-IP")); ip != "" {
-		return ip
+
+	if ip, ok := singleHeaderPublicIP(r.Header, "X-Real-Ip"); ok {
+		return ip.String()
 	}
-	return parseValidIP(r.RemoteAddr)
+
+	if isPublicClientIP(peer) {
+		return peer.String()
+	}
+	return ""
 }
 
 // ProxyHandler is the opt-in first-party reverse proxy for PostHog browser traffic.
@@ -224,6 +337,7 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 
 	c.mu.RLock()
 	httpClient := c.httpClient
+	trustedProxies := c.trustedProxies
 	c.mu.RUnlock()
 
 	var upstreamReq *http.Request
@@ -263,7 +377,7 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 	if lang := sanitizeForwardedHeader(r.Header.Get("Accept-Language")); lang != "" {
 		upstreamReq.Header.Set("Accept-Language", lang)
 	}
-	if ip := resolveClientIP(r); ip != "" {
+	if ip := resolveClientIP(r, trustedProxies); ip != "" {
 		upstreamReq.Header.Set("X-Forwarded-For", ip)
 		upstreamReq.Header.Set("X-Real-IP", ip)
 	}

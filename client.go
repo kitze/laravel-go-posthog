@@ -14,7 +14,9 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,10 +45,11 @@ type flagCacheItem struct {
 type Client struct {
 	configure []func(*Config)
 
-	mu         sync.RWMutex
-	cfg        Config
-	httpClient *http.Client
-	nowFn      func() time.Time
+	mu             sync.RWMutex
+	cfg            Config
+	httpClient     *http.Client
+	trustedProxies []netip.Prefix
+	nowFn          func() time.Time
 
 	flagMu    sync.RWMutex
 	flagCache map[string]flagCacheItem
@@ -79,6 +82,13 @@ func (c *Client) Register(app *laravel.Registrar) error {
 	cfg.AppName = env.String("POSTHOG_APP_NAME", "")
 	cfg.ProxyEnabled = env.Bool("POSTHOG_PROXY_ENABLED", false)
 	cfg.ProxyPath = env.String("POSTHOG_PROXY_PATH", DefaultProxyPath)
+	if rawCIDRs := strings.TrimSpace(env.String("POSTHOG_TRUSTED_PROXY_CIDRS", "")); rawCIDRs != "" {
+		for part := range strings.SplitSeq(rawCIDRs, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				cfg.TrustedProxyCIDRs = append(cfg.TrustedProxyCIDRs, trimmed)
+			}
+		}
+	}
 	cfg.Autocapture = env.Bool("POSTHOG_AUTOCAPTURE", true)
 	cfg.CapturePageview = env.Bool("POSTHOG_CAPTURE_PAGEVIEW", false)
 	cfg.CapturePageleave = env.Bool("POSTHOG_CAPTURE_PAGELEAVE", true)
@@ -101,6 +111,9 @@ func (c *Client) Register(app *laravel.Registrar) error {
 		}
 		prefix = DefaultProxyPath
 	}
+	if _, err := cfg.ValidatedTrustedProxyPrefixes(); err != nil && cfg.ProxyEnabled {
+		return err
+	}
 
 	c.init(cfg)
 	app.Services(c)
@@ -119,24 +132,40 @@ func From(ctx context.Context) *Client {
 	return laravel.ServicesOf[*Client](ctx)
 }
 
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func (c *Client) init(cfg Config) {
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
+	var httpClient *http.Client
+	if cfg.HTTPClient == nil {
 		httpClient = &http.Client{
-			Timeout: cfg.Timeout(),
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:       cfg.Timeout(),
+			CheckRedirect: noRedirect,
 		}
+	} else {
+		cp := *cfg.HTTPClient
+		if cp.CheckRedirect == nil {
+			cp.CheckRedirect = noRedirect
+		}
+		httpClient = &cp
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	trustedProxies, err := cfg.ValidatedTrustedProxyPrefixes()
+	if err != nil {
+		// Fail closed if any configured CIDR is malformed.
+		trustedProxies = nil
+	}
+
+	cfg.TrustedProxyCIDRs = slices.Clone(cfg.TrustedProxyCIDRs)
 
 	c.mu.Lock()
 	c.cfg = cfg
 	c.httpClient = httpClient
+	c.trustedProxies = trustedProxies
 	c.nowFn = nowFn
 	c.mu.Unlock()
 
@@ -149,7 +178,9 @@ func (c *Client) init(cfg Config) {
 func (c *Client) Config() Config {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.cfg
+	cp := c.cfg
+	cp.TrustedProxyCIDRs = slices.Clone(c.cfg.TrustedProxyCIDRs)
+	return cp
 }
 
 // IsActive returns true when PostHog is enabled with a valid API key and host.

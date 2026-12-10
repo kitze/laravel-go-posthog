@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -49,6 +50,11 @@ type Config struct {
 
 	// ProxyPath is the mounted reverse proxy prefix (default "/ingest").
 	ProxyPath string
+
+	// TrustedProxyCIDRs restricts which immediate peer IPs/CIDRs are allowed to supply
+	// forwarding headers (CF-Connecting-IP, True-Client-IP, X-Forwarded-For, X-Real-IP)
+	// in ProxyHandler. Default empty = fail closed to r.RemoteAddr.
+	TrustedProxyCIDRs []string
 
 	// Client feature toggles surfaced via ClientConfig.
 	Autocapture       bool
@@ -178,6 +184,32 @@ func (c *Config) NormalizedProxyPath() (string, error) {
 		}
 	}
 	return trimmed, nil
+}
+
+// ValidatedTrustedProxyPrefixes parses and validates TrustedProxyCIDRs into
+// canonical netip.Prefix entries (accepting both CIDR notation and single IPs).
+func (c *Config) ValidatedTrustedProxyPrefixes() ([]netip.Prefix, error) {
+	if len(c.TrustedProxyCIDRs) == 0 {
+		return nil, nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(c.TrustedProxyCIDRs))
+	for _, raw := range c.TrustedProxyCIDRs {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(entry); err == nil {
+			prefixes = append(prefixes, prefix.Masked())
+			continue
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			unmapped := addr.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(unmapped, unmapped.BitLen()))
+			continue
+		}
+		return nil, wrapError(ErrInvalidConfig, fmt.Sprintf("invalid POSTHOG_TRUSTED_PROXY_CIDRS entry %q: expected IP or CIDR", entry), nil)
+	}
+	return prefixes, nil
 }
 
 func (c *Config) NormalizedPersonProfiles() string {
