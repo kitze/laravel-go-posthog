@@ -30,7 +30,7 @@ import (
 
 const (
 	libName             = "laravel-go-posthog"
-	libVersion          = "0.1.0"
+	libVersion          = "0.2.0"
 	maxDeviceIDLen      = 128
 	maxResponseBody     = 2 << 20 // 2 MiB
 	maxFlagCacheEntries = 10_000
