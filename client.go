@@ -6,6 +6,7 @@ package posthog
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	laravel "go.laravel.com"
@@ -30,15 +32,49 @@ import (
 
 const (
 	libName             = "laravel-go-posthog"
-	libVersion          = "0.2.0"
+	libVersion          = "0.2.1"
 	maxDeviceIDLen      = 128
 	maxResponseBody     = 2 << 20 // 2 MiB
 	maxFlagCacheEntries = 10_000
 )
 
 type flagCacheItem struct {
+	key       string
 	resp      FeatureFlagsResponse
 	expiresAt time.Time
+	index     int
+}
+
+type flagCacheHeap []*flagCacheItem
+
+func (h flagCacheHeap) Len() int           { return len(h) }
+func (h flagCacheHeap) Less(i, j int) bool { return h[i].expiresAt.Before(h[j].expiresAt) }
+func (h flagCacheHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *flagCacheHeap) Push(x any) {
+	item := x.(*flagCacheItem)
+	item.index = len(*h)
+	*h = append(*h, item)
+}
+func (h *flagCacheHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	item.index = -1
+	*h = old[:n-1]
+	return item
+}
+
+type flagFlightCall struct {
+	done    chan struct{}
+	resp    FeatureFlagsResponse
+	err     error
+	waiters int
+	cancel  context.CancelFunc
 }
 
 // Client is the Laravel package & service for PostHog analytics, feature flags, and proxy routing.
@@ -50,9 +86,16 @@ type Client struct {
 	httpClient     *http.Client
 	trustedProxies []netip.Prefix
 	nowFn          func() time.Time
+	exceptionSlots chan struct{}
+
+	droppedExceptions atomic.Uint64
 
 	flagMu    sync.RWMutex
-	flagCache map[string]flagCacheItem
+	flagCache map[string]*flagCacheItem
+	flagHeap  flagCacheHeap
+
+	flightMu    sync.Mutex
+	flagFlights map[string]*flagFlightCall
 }
 
 // New creates a new posthog Laravel package.
@@ -97,6 +140,7 @@ func (c *Client) Register(app *laravel.Registrar) error {
 	cfg.PersonProfiles = env.String("POSTHOG_PERSON_PROFILES", "identified_only")
 	cfg.RespectConsent = env.Bool("POSTHOG_RESPECT_CONSENT", false)
 	cfg.FlagCacheTTLSecs = env.Int("POSTHOG_FLAG_CACHE_TTL_SECS", DefaultFlagCacheTTLSecs)
+	cfg.MaxAsyncExceptions = env.Int("POSTHOG_MAX_ASYNC_EXCEPTIONS", DefaultMaxAsyncExceptions)
 
 	for _, fn := range c.configure {
 		if fn != nil {
@@ -145,6 +189,9 @@ func (c *Client) init(cfg Config) {
 		}
 	} else {
 		cp := *cfg.HTTPClient
+		if cp.Timeout == 0 {
+			cp.Timeout = cfg.Timeout()
+		}
 		if cp.CheckRedirect == nil {
 			cp.CheckRedirect = noRedirect
 		}
@@ -161,17 +208,44 @@ func (c *Client) init(cfg Config) {
 	}
 
 	cfg.TrustedProxyCIDRs = slices.Clone(cfg.TrustedProxyCIDRs)
+	slots := make(chan struct{}, cfg.EffectiveMaxAsyncExceptions())
 
 	c.mu.Lock()
 	c.cfg = cfg
 	c.httpClient = httpClient
 	c.trustedProxies = trustedProxies
 	c.nowFn = nowFn
+	c.exceptionSlots = slots
 	c.mu.Unlock()
 
 	c.flagMu.Lock()
-	c.flagCache = make(map[string]flagCacheItem)
+	c.flagCache = make(map[string]*flagCacheItem)
+	c.flagHeap = nil
 	c.flagMu.Unlock()
+
+	c.flightMu.Lock()
+	c.flagFlights = make(map[string]*flagFlightCall)
+	c.flightMu.Unlock()
+}
+
+// DroppedExceptions returns the count of asynchronous exceptions dropped due to backpressure.
+func (c *Client) DroppedExceptions() uint64 {
+	return c.droppedExceptions.Load()
+}
+
+func (c *Client) getExceptionSlots() chan struct{} {
+	c.mu.RLock()
+	slots := c.exceptionSlots
+	c.mu.RUnlock()
+	if slots != nil {
+		return slots
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.exceptionSlots == nil {
+		c.exceptionSlots = make(chan struct{}, c.cfg.EffectiveMaxAsyncExceptions())
+	}
+	return c.exceptionSlots
 }
 
 // Config returns a copy of the active Config.
@@ -304,8 +378,8 @@ func (c *Client) Capture(ctx context.Context, event CaptureEvent) error {
 	}
 	payload := map[string]any{
 		"api_key":     apiKey,
-		"event":       event.Event,
-		"distinct_id": event.DistinctID,
+		"event":       strings.TrimSpace(event.Event),
+		"distinct_id": strings.TrimSpace(event.DistinctID),
 		"properties":  c.enrichProperties(&cfg, event.Properties),
 	}
 	if event.Timestamp != "" {
@@ -337,8 +411,8 @@ func (c *Client) Batch(ctx context.Context, events []CaptureEvent) error {
 	batch := make([]map[string]any, len(events))
 	for i, ev := range events {
 		item := map[string]any{
-			"event":       ev.Event,
-			"distinct_id": ev.DistinctID,
+			"event":       strings.TrimSpace(ev.Event),
+			"distinct_id": strings.TrimSpace(ev.DistinctID),
 			"properties":  c.enrichProperties(&cfg, ev.Properties),
 		}
 		if ev.Timestamp != "" {
@@ -379,6 +453,9 @@ func (c *Client) IdentifyWithDevice(ctx context.Context, distinctID, anonDistinc
 
 // Alias creates an alias linking alias to distinctID ($create_alias).
 func (c *Client) Alias(ctx context.Context, distinctID, alias string) error {
+	if !c.Config().Enabled {
+		return nil
+	}
 	trimmed := strings.TrimSpace(alias)
 	if trimmed == "" {
 		return wrapError(ErrInvalidRequest, "`alias` must not be empty", nil)
@@ -389,6 +466,9 @@ func (c *Client) Alias(ctx context.Context, distinctID, alias string) error {
 
 // GroupIdentify identifies a PostHog group with $group_set properties ($groupidentify).
 func (c *Client) GroupIdentify(ctx context.Context, groupType, groupKey string, props map[string]any) error {
+	if !c.Config().Enabled {
+		return nil
+	}
 	gt := strings.TrimSpace(groupType)
 	gk := strings.TrimSpace(groupKey)
 	if gt == "" || gk == "" {
@@ -407,21 +487,23 @@ func (c *Client) CaptureException(ctx context.Context, distinctID, exceptionType
 	if !cfg.Enabled || !cfg.CaptureExceptions {
 		return nil
 	}
-	ev := NewEvent("$exception", distinctID).
-		Prop("$exception_type", exceptionType).
-		Prop("$exception_message", message).
-		Prop("$exception_list", []map[string]any{{
-			"type":  exceptionType,
-			"value": message,
-			"mechanism": map[string]any{
-				"handled": true,
-				"type":    "generic",
-			},
-		}})
-	for k, v := range extra {
-		ev = ev.Prop(k, v)
-	}
-	return c.Capture(ctx, ev)
+	props := make(map[string]any, len(extra)+3)
+	maps.Copy(props, extra)
+	props["$exception_type"] = exceptionType
+	props["$exception_message"] = message
+	props["$exception_list"] = []map[string]any{{
+		"type":  exceptionType,
+		"value": message,
+		"mechanism": map[string]any{
+			"handled": true,
+			"type":    "generic",
+		},
+	}}
+	return c.Capture(ctx, CaptureEvent{
+		Event:      "$exception",
+		DistinctID: distinctID,
+		Properties: props,
+	})
 }
 
 // EvaluateFlags evaluates PostHog feature flags via POST /decide/?v=3 with deterministic TTL caching.
@@ -430,6 +512,9 @@ func (c *Client) EvaluateFlags(ctx context.Context, distinctID string, groups ma
 	if !cfg.Enabled {
 		return &FeatureFlagsResponse{}, nil
 	}
+	if ctx == nil {
+		return nil, wrapError(ErrHTTP, "context must not be nil", nil)
+	}
 	trimmedID := strings.TrimSpace(distinctID)
 	if trimmedID == "" {
 		return nil, wrapError(ErrInvalidRequest, "`distinctID` must not be empty", nil)
@@ -437,18 +522,6 @@ func (c *Client) EvaluateFlags(ctx context.Context, distinctID string, groups ma
 	host, apiKey, err := c.ready(&cfg)
 	if err != nil {
 		return nil, err
-	}
-
-	ttl := cfg.EffectiveFlagCacheTTL()
-	cacheKey, err := flagsCacheKey(host, apiKey, trimmedID, groups, personProps)
-	if err != nil {
-		return nil, wrapError(ErrInvalidRequest, "failed to encode feature flag inputs", err)
-	}
-
-	if ttl > 0 {
-		if cached, ok := c.getCachedFlags(ctx, cacheKey); ok {
-			return &cached, nil
-		}
 	}
 
 	body := map[string]any{
@@ -461,19 +534,111 @@ func (c *Client) EvaluateFlags(ctx context.Context, distinctID string, groups ma
 	if len(personProps) > 0 {
 		body["person_properties"] = personProps
 	}
-
-	raw, err := c.postJSON(ctx, host+"/decide/?v=3", body)
+	encodedBody, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return nil, wrapError(ErrInvalidRequest, "failed to encode feature flag inputs", err)
+	}
+
+	ttl := cfg.EffectiveFlagCacheTTL()
+	if ttl <= 0 {
+		resp, err := c.fetchFlags(ctx, host, encodedBody)
+		if err != nil {
+			return nil, err
+		}
+		return &resp, nil
+	}
+
+	cacheKey := flagsCacheKeyFromBody(host, ttl, encodedBody)
+	if cached, ok := c.getCachedFlags(ctx, cacheKey); ok {
+		return &cached, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, wrapError(ErrHTTP, err.Error(), err)
+	}
+
+	c.flightMu.Lock()
+	if c.flagFlights == nil {
+		c.flagFlights = make(map[string]*flagFlightCall)
+	}
+	call, inFlight := c.flagFlights[cacheKey]
+	if inFlight {
+		call.waiters++
+		c.flightMu.Unlock()
+	} else {
+		callCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		call = &flagFlightCall{
+			done:    make(chan struct{}),
+			waiters: 1,
+			cancel:  cancel,
+		}
+		c.flagFlights[cacheKey] = call
+		c.flightMu.Unlock()
+
+		go func() {
+			defer cancel()
+			defer func() {
+				if rec := recover(); rec != nil {
+					call.err = wrapError(ErrHTTP, fmt.Sprintf("flag evaluation panicked: %v", rec), nil)
+				}
+				c.flightMu.Lock()
+				if c.flagFlights[cacheKey] == call {
+					delete(c.flagFlights, cacheKey)
+				}
+				c.flightMu.Unlock()
+				close(call.done)
+			}()
+			if cached, ok := c.getCachedFlags(callCtx, cacheKey); ok {
+				call.resp = cached
+				return
+			}
+			resp, err := c.fetchFlags(callCtx, host, encodedBody)
+			if err != nil {
+				call.err = err
+				return
+			}
+			c.putCachedFlags(callCtx, cacheKey, resp, ttl)
+			call.resp = resp
+		}()
+	}
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		cloned := cloneFlagsResp(call.resp)
+		return &cloned, nil
+	case <-ctx.Done():
+		c.flightMu.Lock()
+		call.waiters--
+		shouldCancel := call.waiters == 0
+		if shouldCancel && c.flagFlights[cacheKey] == call {
+			delete(c.flagFlights, cacheKey)
+		}
+		c.flightMu.Unlock()
+		if shouldCancel {
+			call.cancel()
+		}
+		return nil, wrapError(ErrHTTP, ctx.Err().Error(), ctx.Err())
+	}
+}
+
+func (c *Client) fetchFlags(ctx context.Context, host string, encodedBody []byte) (FeatureFlagsResponse, error) {
+	raw, err := c.postRawJSON(ctx, host+"/decide/?v=3", encodedBody)
+	if err != nil {
+		return FeatureFlagsResponse{}, err
 	}
 	var parsed FeatureFlagsResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, wrapError(ErrAPI, "invalid PostHog /decide response", err)
+		return FeatureFlagsResponse{}, wrapError(ErrAPI, "invalid PostHog /decide response", err)
 	}
-	if ttl > 0 {
-		c.putCachedFlags(ctx, cacheKey, parsed, ttl)
+	if parsed.ErrorsWhileComputingFlags {
+		return FeatureFlagsResponse{}, wrapError(ErrAPI, "PostHog failed to compute feature flags", nil)
 	}
-	return &parsed, nil
+	if parsed.FeatureFlags == nil {
+		return FeatureFlagsResponse{}, wrapError(ErrAPI, "PostHog /decide response is missing featureFlags", nil)
+	}
+	return parsed, nil
 }
 
 // GetAllFlags returns all evaluated feature flags and payloads for distinctID.
@@ -502,16 +667,22 @@ func (c *Client) getCachedFlags(ctx context.Context, key string) (FeatureFlagsRe
 
 	c.flagMu.RLock()
 	item, ok := c.flagCache[key]
+	if ok && now.Before(item.expiresAt) {
+		cloned := cloneFlagsResp(item.resp)
+		c.flagMu.RUnlock()
+		return cloned, true
+	}
 	c.flagMu.RUnlock()
 	if !ok {
 		return FeatureFlagsResponse{}, false
 	}
-	if now.Before(item.expiresAt) {
-		return cloneFlagsResp(item.resp), true
-	}
+
 	c.flagMu.Lock()
 	if cur, exists := c.flagCache[key]; exists && !now.Before(cur.expiresAt) {
 		delete(c.flagCache, key)
+		if cur.index >= 0 && cur.index < len(c.flagHeap) {
+			heap.Remove(&c.flagHeap, cur.index)
+		}
 	}
 	c.flagMu.Unlock()
 	return FeatureFlagsResponse{}, false
@@ -526,26 +697,40 @@ func (c *Client) putCachedFlags(ctx context.Context, key string, resp FeatureFla
 	now := c.nowFn()
 	c.mu.RUnlock()
 
+	expiresAt := now.Add(ttl)
+
 	c.flagMu.Lock()
 	if c.flagCache == nil {
-		c.flagCache = make(map[string]flagCacheItem)
+		c.flagCache = make(map[string]*flagCacheItem)
 	}
-	if _, exists := c.flagCache[key]; !exists && len(c.flagCache) >= maxFlagCacheEntries {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, it := range c.flagCache {
-			if !now.Before(it.expiresAt) {
-				delete(c.flagCache, k)
-			} else if oldestKey == "" || it.expiresAt.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = it.expiresAt
-			}
+	if existing, exists := c.flagCache[key]; exists {
+		existing.resp = cloned
+		existing.expiresAt = expiresAt
+		if existing.index >= 0 && existing.index < len(c.flagHeap) {
+			heap.Fix(&c.flagHeap, existing.index)
 		}
-		if len(c.flagCache) >= maxFlagCacheEntries && oldestKey != "" {
-			delete(c.flagCache, oldestKey)
-		}
+		c.flagMu.Unlock()
+		return
 	}
-	c.flagCache[key] = flagCacheItem{resp: cloned, expiresAt: now.Add(ttl)}
+	// Evict earliest-expiring entries (naturally removing expired items first) in O(log N).
+	for len(c.flagCache) >= maxFlagCacheEntries && len(c.flagHeap) > 0 {
+		oldest := heap.Pop(&c.flagHeap).(*flagCacheItem)
+		delete(c.flagCache, oldest.key)
+	}
+	for range 4 {
+		if len(c.flagHeap) == 0 || now.Before(c.flagHeap[0].expiresAt) {
+			break
+		}
+		expired := heap.Pop(&c.flagHeap).(*flagCacheItem)
+		delete(c.flagCache, expired.key)
+	}
+	item := &flagCacheItem{
+		key:       key,
+		resp:      cloned,
+		expiresAt: expiresAt,
+	}
+	heap.Push(&c.flagHeap, item)
+	c.flagCache[key] = item
 	c.flagMu.Unlock()
 }
 
@@ -620,6 +805,10 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, payload any) ([]
 	if err != nil {
 		return nil, wrapError(ErrInvalidRequest, "failed to serialize payload", err)
 	}
+	return c.postRawJSON(ctx, endpoint, encoded)
+}
+
+func (c *Client) postRawJSON(ctx context.Context, endpoint string, encoded []byte) ([]byte, error) {
 	c.mu.RLock()
 	httpClient := c.httpClient
 	c.mu.RUnlock()
@@ -665,26 +854,12 @@ func validateEvent(event CaptureEvent) error {
 	return nil
 }
 
-func flagsCacheKey(host, apiKey, distinctID string, groups map[string]string, personProps map[string]any) (string, error) {
-	keyInput := struct {
-		Host        string            `json:"host"`
-		APIKey      string            `json:"apiKey"`
-		DistinctID  string            `json:"distinctId"`
-		Groups      map[string]string `json:"groups,omitempty"`
-		PersonProps map[string]any    `json:"personProps,omitempty"`
-	}{
-		Host:        host,
-		APIKey:      apiKey,
-		DistinctID:  distinctID,
-		Groups:      groups,
-		PersonProps: personProps,
-	}
-	encoded, err := json.Marshal(keyInput)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(encoded)
-	return "posthog:flags:v2:" + hex.EncodeToString(sum[:16]), nil
+func flagsCacheKeyFromBody(host string, ttl time.Duration, encodedBody []byte) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%d:%s\x00", len(host), host)
+	_, _ = h.Write(encodedBody)
+	sum := h.Sum(nil)
+	return fmt.Sprintf("posthog:flags:v3:%s:ttl:%d", hex.EncodeToString(sum[:16]), int64(ttl/time.Second))
 }
 
 func sanitizeDeviceID(raw string) (string, bool) {

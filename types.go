@@ -1,7 +1,6 @@
 package posthog
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -42,11 +41,8 @@ func (e *Error) StatusCode() int {
 func (e *Error) Unwrap() error { return e.Err }
 
 func (e *Error) Is(target error) bool {
-	var other *Error
-	if errors.As(target, &other) {
-		return e.Code != "" && e.Code == other.Code
-	}
-	return false
+	other, ok := target.(*Error)
+	return ok && e != nil && other != nil && e.Code != "" && e.Code == other.Code
 }
 
 func wrapError(base *Error, detail string, cause error) *Error {
@@ -121,10 +117,16 @@ func (e CaptureEvent) Group(groupType, groupKey string) CaptureEvent {
 	props := make(map[string]any, len(e.Properties)+1)
 	maps.Copy(props, e.Properties)
 	var groups map[string]any
-	if existing, ok := props["$groups"].(map[string]any); ok {
+	switch existing := props["$groups"].(type) {
+	case map[string]any:
 		groups = make(map[string]any, len(existing)+1)
 		maps.Copy(groups, existing)
-	} else {
+	case map[string]string:
+		groups = make(map[string]any, len(existing)+1)
+		for k, v := range existing {
+			groups[k] = v
+		}
+	default:
 		groups = make(map[string]any, 1)
 	}
 	groups[groupType] = groupKey

@@ -11,15 +11,16 @@ import (
 )
 
 const (
-	DefaultHost             = "https://us.i.posthog.com"
-	DefaultProxyPath        = "/ingest"
-	DefaultTimeoutSecs      = 10
-	MinTimeoutSecs          = 1
-	MaxTimeoutSecs          = 60
-	DefaultFlagCacheTTLSecs = 60
-	MaxFlagCacheTTLSecs     = 86_400
-	MaxBatchEvents          = 1000
-	MaxProxyBodyBytes       = 2 * 1024 * 1024
+	DefaultHost               = "https://us.i.posthog.com"
+	DefaultProxyPath          = "/ingest"
+	DefaultTimeoutSecs        = 10
+	MinTimeoutSecs            = 1
+	MaxTimeoutSecs            = 60
+	DefaultFlagCacheTTLSecs   = 60
+	MaxFlagCacheTTLSecs       = 86_400
+	DefaultMaxAsyncExceptions = 32
+	MaxBatchEvents            = 1000
+	MaxProxyBodyBytes         = 2 * 1024 * 1024
 )
 
 // Config configures the host-agnostic PostHog integration (US Cloud, EU Cloud, or self-hosted).
@@ -68,6 +69,9 @@ type Config struct {
 	// FlagCacheTTLSecs caches /decide/?v=3 responses (default 60s; 0 disables caching; max 86400s).
 	FlagCacheTTLSecs int
 
+	// MaxAsyncExceptions caps concurrent background exception-reporting goroutines per Client (default 32).
+	MaxAsyncExceptions int
+
 	// HTTPClient optionally overrides the outbound HTTP client.
 	HTTPClient *http.Client
 
@@ -78,18 +82,19 @@ type Config struct {
 // DefaultConfig returns safe defaults matching laravel-rust-posthog.
 func DefaultConfig() Config {
 	return Config{
-		Enabled:           false,
-		Host:              DefaultHost,
-		TimeoutSecs:       DefaultTimeoutSecs,
-		ProxyPath:         DefaultProxyPath,
-		Autocapture:       true,
-		CapturePageview:   false,
-		CapturePageleave:  true,
-		CaptureExceptions: true,
-		SessionRecording:  false,
-		PersonProfiles:    "identified_only",
-		RespectConsent:    false,
-		FlagCacheTTLSecs:  DefaultFlagCacheTTLSecs,
+		Enabled:            false,
+		Host:               DefaultHost,
+		TimeoutSecs:        DefaultTimeoutSecs,
+		ProxyPath:          DefaultProxyPath,
+		Autocapture:        true,
+		CapturePageview:    false,
+		CapturePageleave:   true,
+		CaptureExceptions:  true,
+		SessionRecording:   false,
+		PersonProfiles:     "identified_only",
+		RespectConsent:     false,
+		FlagCacheTTLSecs:   DefaultFlagCacheTTLSecs,
+		MaxAsyncExceptions: DefaultMaxAsyncExceptions,
 	}
 }
 
@@ -240,6 +245,13 @@ func (c *Config) EffectiveFlagCacheTTL() time.Duration {
 	}
 	secs := min(c.FlagCacheTTLSecs, MaxFlagCacheTTLSecs)
 	return time.Duration(secs) * time.Second
+}
+
+func (c *Config) EffectiveMaxAsyncExceptions() int {
+	if c.MaxAsyncExceptions <= 0 {
+		return DefaultMaxAsyncExceptions
+	}
+	return c.MaxAsyncExceptions
 }
 
 func isLoopbackHost(host string) bool {

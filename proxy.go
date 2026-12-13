@@ -2,6 +2,7 @@ package posthog
 
 import (
 	"bytes"
+	"compress/gzip"
 	"io"
 	"net"
 	"net/http"
@@ -131,14 +132,14 @@ func sanitizeForwardedHeader(raw string) string {
 
 var bogonPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT (RFC 6598)
-	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
-	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking (RFC 2544)
-	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved for future use + broadcast
-	netip.MustParsePrefix("100::/64"),        // Discard-only (RFC 6666)
-	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
-	netip.MustParsePrefix("2001:db8::/32"),   // Documentation IPv6
+	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),   // IETF Protocol Assignments
+	netip.MustParsePrefix("198.18.0.0/15"),  // Benchmarking (RFC 2544)
+	netip.MustParsePrefix("240.0.0.0/4"),    // Reserved for future use + broadcast
+	netip.MustParsePrefix("100::/64"),       // Discard-only (RFC 6666)
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use
+	netip.MustParsePrefix("2001:db8::/32"),  // Documentation IPv6
 }
 
 func parseAddr(raw string) (netip.Addr, bool) {
@@ -309,6 +310,13 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)
 	}
 
+	method := strings.ToUpper(r.Method)
+	switch method {
+	case http.MethodPost, http.MethodGet, http.MethodHead:
+	default:
+		return web.Abort(http.StatusMethodNotAllowed).WithHeader("Allow", "GET, HEAD, POST")
+	}
+
 	ua := sanitizeForwardedHeader(r.Header.Get("User-Agent"))
 	if isIngestEventPath(subpath) && IsBotUserAgent(ua) {
 		return (&web.Response{
@@ -341,7 +349,8 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 	c.mu.RUnlock()
 
 	var upstreamReq *http.Request
-	if strings.EqualFold(r.Method, http.MethodPost) {
+	switch method {
+	case http.MethodPost:
 		body, err := io.ReadAll(io.LimitReader(r.Body, MaxProxyBodyBytes+1))
 		if err != nil {
 			return web.Abortf(http.StatusBadRequest, "Failed to read request body.")
@@ -361,9 +370,9 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 		if ce := sanitizeForwardedHeader(r.Header.Get("Content-Encoding")); ce != "" {
 			upstreamReq.Header.Set("Content-Encoding", ce)
 		}
-	} else {
+	case http.MethodGet, http.MethodHead:
 		var err error
-		upstreamReq, err = http.NewRequestWithContext(r, http.MethodGet, target, nil)
+		upstreamReq, err = http.NewRequestWithContext(r, method, target, nil)
 		if err != nil {
 			return web.Abortf(http.StatusBadGateway, "PostHog upstream request failed.")
 		}
@@ -371,6 +380,7 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 
 	// Explicitly never copy Cookie or Authorization headers onto upstreamReq!
 	upstreamReq.Header.Set("Accept", "*/*")
+	upstreamReq.Header.Set("Accept-Encoding", "identity")
 	if ua != "" {
 		upstreamReq.Header.Set("User-Agent", ua)
 	}
@@ -388,12 +398,30 @@ func (c *Client) ProxyHandler(r *web.Request) *web.Response {
 	}
 	defer upstreamResp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(upstreamResp.Body, MaxProxyBodyBytes+1))
-	if err != nil {
-		return web.Abortf(http.StatusBadGateway, "PostHog upstream response failed.")
-	}
-	if len(respBytes) > MaxProxyBodyBytes {
-		return web.Abortf(http.StatusBadGateway, "PostHog upstream response too large.")
+	var respBytes []byte
+	if method != http.MethodHead {
+		bodyReader := io.Reader(upstreamResp.Body)
+		ce := strings.TrimSpace(upstreamResp.Header.Get("Content-Encoding"))
+		switch {
+		case ce == "" || strings.EqualFold(ce, "identity"):
+		case strings.EqualFold(ce, "gzip"):
+			gz, err := gzip.NewReader(upstreamResp.Body)
+			if err != nil {
+				return web.Abortf(http.StatusBadGateway, "Failed to decode PostHog upstream response.")
+			}
+			defer gz.Close()
+			bodyReader = gz
+		default:
+			return web.Abortf(http.StatusBadGateway, "Unsupported PostHog upstream content encoding.")
+		}
+
+		respBytes, err = io.ReadAll(io.LimitReader(bodyReader, MaxProxyBodyBytes+1))
+		if err != nil {
+			return web.Abortf(http.StatusBadGateway, "PostHog upstream response failed.")
+		}
+		if len(respBytes) > MaxProxyBodyBytes {
+			return web.Abortf(http.StatusBadGateway, "PostHog upstream response too large.")
+		}
 	}
 
 	ct := strings.TrimSpace(upstreamResp.Header.Get("Content-Type"))

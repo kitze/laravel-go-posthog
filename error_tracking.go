@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
@@ -19,6 +21,11 @@ const (
 )
 
 type errorReportedKey struct{}
+
+type requestReportState struct {
+	request  *web.Request
+	reported atomic.Bool
+}
 
 // ErrorTrackingConfig tunes automatic server-side $exception reporting for
 // ErrorTrackingMiddleware and ReportError. Zero value uses safe production defaults.
@@ -46,6 +53,14 @@ type ErrorTrackingConfig struct {
 	// Sync executes CaptureException synchronously instead of in a background goroutine.
 	// Intended for tests; keep false in production so telemetry never adds request latency.
 	Sync bool
+
+	// OnDeliveryError is optionally called when automatic exception delivery returns an error
+	// or recovers from a panic. Invoked outside the reporting pipeline with panic recovery.
+	OnDeliveryError func(error)
+
+	// OnDrop is optionally called when an asynchronous exception is dropped because the
+	// client's background exception concurrency limit is saturated.
+	OnDrop func()
 }
 
 // ErrorTrackingMiddleware captures unhandled panics (re-panicking after scheduling telemetry)
@@ -76,15 +91,16 @@ func (m ErrorTrackingMiddleware) Handle(r *web.Request, next web.Next) (resp *we
 		return next(r)
 	}
 
-	// Attach a per-request dedupe flag so web.Errors.Report and ErrorTrackingMiddleware
-	// never emit two $exception events for the same failing request.
-	reported := &atomic.Bool{}
-	r = r.WithContext(context.WithValue(r.Context(), errorReportedKey{}, reported))
+	// Attach per-request reporting state so web.Errors.Report (including via derived contexts)
+	// and ErrorTrackingMiddleware share request metadata and never emit duplicate $exception events.
+	state := &requestReportState{}
+	r = r.WithContext(context.WithValue(r.Context(), errorReportedKey{}, state))
+	state.request = r
 
 	if !m.Config.DisablePanics {
 		defer func() {
 			if rec := recover(); rec != nil {
-				if reported.CompareAndSwap(false, true) {
+				if state.reported.CompareAndSwap(false, true) {
 					maxStack := m.Config.MaxStackBytes
 					if maxStack <= 0 {
 						maxStack = defaultMaxStackBytes
@@ -105,7 +121,7 @@ func (m ErrorTrackingMiddleware) Handle(r *web.Request, next web.Next) (resp *we
 	resp = next(r)
 
 	if !m.Config.Disable5xx && resp != nil && resp.Status >= http.StatusInternalServerError {
-		if reported.CompareAndSwap(false, true) {
+		if state.reported.CompareAndSwap(false, true) {
 			extra := requestErrorProps(r, resp.Status)
 			dispatchException(
 				r,
@@ -139,17 +155,27 @@ func ReportError(cfg ...ErrorTrackingConfig) func(ctx context.Context, err error
 			return
 		}
 
-		if r, ok := ctx.(*web.Request); ok && r != nil {
+		var r *web.Request
+		var state *requestReportState
+		if direct, ok := ctx.(*web.Request); ok && direct != nil {
+			r = direct
+			if s, ok := direct.Context().Value(errorReportedKey{}).(*requestReportState); ok && s != nil {
+				state = s
+			}
+		} else if s, ok := ctx.Value(errorReportedKey{}).(*requestReportState); ok && s != nil {
+			state = s
+			r = s.request
+		}
+
+		if r != nil {
 			if shouldSkipPath(r.URL.Path, ph.Config().ProxyPath, c.SkipPaths) {
 				return
 			}
-			if flag, ok := r.Context().Value(errorReportedKey{}).(*atomic.Bool); ok && flag != nil {
-				if !flag.CompareAndSwap(false, true) {
-					return
-				}
-			}
 			status := web.StatusOf(err)
 			if status < http.StatusInternalServerError {
+				return
+			}
+			if state != nil && !state.reported.CompareAndSwap(false, true) {
 				return
 			}
 			extra := requestErrorProps(r, status)
@@ -228,7 +254,7 @@ func requestErrorProps(r *web.Request, status int) map[string]any {
 	if r.Host != "" {
 		props["host"] = r.Host
 		scheme := "https"
-		if r.TLS == nil && strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") {
+		if r.TLS == nil && isLoopbackHost(extractHostName(r.Host)) {
 			scheme = "http"
 		}
 		props["$current_url"] = scheme + "://" + r.Host + r.URL.Path
@@ -239,20 +265,61 @@ func requestErrorProps(r *web.Request, status int) map[string]any {
 	return props
 }
 
+func extractHostName(host string) string {
+	if net.ParseIP(host) != nil {
+		return host
+	}
+	return (&url.URL{Host: host}).Hostname()
+}
+
 func dispatchException(ctx context.Context, ph *Client, cfg ErrorTrackingConfig, distinctID, exType, msg string, extra map[string]any) {
 	timeout := cfg.AsyncTimeout
 	if timeout <= 0 {
 		timeout = defaultAsyncTimeout
 	}
-	send := func() {
+	notifyErr := func(err error) {
+		if err == nil || cfg.OnDeliveryError == nil {
+			return
+		}
 		defer func() { _ = recover() }()
+		cfg.OnDeliveryError(err)
+	}
+	send := func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				var panicErr error
+				if err, ok := rec.(error); ok {
+					panicErr = fmt.Errorf("posthog exception delivery panicked: %w", err)
+				} else {
+					panicErr = fmt.Errorf("posthog exception delivery panicked: %v", rec)
+				}
+				notifyErr(panicErr)
+			}
+		}()
 		detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		_ = ph.CaptureException(detached, distinctID, exType, msg, extra)
+		if err := ph.CaptureException(detached, distinctID, exType, msg, extra); err != nil {
+			notifyErr(err)
+		}
 	}
 	if cfg.Sync {
 		send()
 		return
 	}
-	go send()
+	slots := ph.getExceptionSlots()
+	select {
+	case slots <- struct{}{}:
+		go func() {
+			defer func() { <-slots }()
+			send()
+		}()
+	default:
+		ph.droppedExceptions.Add(1)
+		if cfg.OnDrop != nil {
+			func() {
+				defer func() { _ = recover() }()
+				cfg.OnDrop()
+			}()
+		}
+	}
 }
