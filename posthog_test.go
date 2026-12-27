@@ -562,7 +562,7 @@ func TestProxyTrustedCIDRsRightToLeftXFFBogonsWhatsAppAndNoRedirectSSRF(t *testi
 		"POSTHOG_TRUSTED_PROXY_CIDRS": "10.0.0.2/32, 172.16.0.9/32",
 	}, laravel.Options{
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
-			m.Proxies = []string{"10.0.0.2/32", "172.16.0.9/32"}
+			m.TrustedProxies = []string{"10.0.0.2/32", "172.16.0.9/32"}
 		},
 		Packages: []laravel.Package{posthog.New(func(cfg *posthog.Config) {
 			cfg.HTTPClient = upstream.Client()
